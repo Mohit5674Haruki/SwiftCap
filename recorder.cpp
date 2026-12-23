@@ -45,7 +45,154 @@ wstring path;
 HWND panel;
 bool bench, benchCursor;
 bool captureCursor = true;
+#include <algorithm>
+#include <audioclient.h>
+#include <cmath>
+#include <mmdeviceapi.h>
+#include <vector>
+
+bool captureMic, captureSystem, benchAudio, audioError;
+struct AudioTrack {
+  static constexpr int hz = 48000, capacity = hz * 2, block = 1024;
+  ComPtr<IAudioClient> clients[2];
+  ComPtr<IAudioCaptureClient> inputs[2];
+  std::vector<int> mix;
+  DWORD stream = 0;
+  long long origin = 0, written = 0;
+  ~AudioTrack() {
+    for (auto &c : clients)
+      if (c)
+        c->Stop();
+  }
+  bool enabled() const { return captureMic || captureSystem || benchAudio; }
+  void openDevices() {
+    ComPtr<IMMDeviceEnumerator> devices;
+    CHECK(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+                           CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&devices)));
+    WAVEFORMATEX format{WAVE_FORMAT_PCM, 2, hz, hz * 4, 4, 16, 0};
+    for (int i = 0; i < 2; ++i) {
+      if (!(i == 0 ? captureSystem : captureMic))
+        continue;
+      ComPtr<IMMDevice> endpoint;
+      CHECK(devices->GetDefaultAudioEndpoint(i == 0 ? eRender : eCapture,
+                                             eConsole, &endpoint));
+      CHECK(endpoint->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER,
+                               nullptr, (void **)clients[i].GetAddressOf()));
+      // Shared-mode conversion and high-quality resampling.
+      constexpr DWORD autoConvertPcm = 0x80000000,
+                      srcDefaultQuality = 0x08000000;
+      DWORD flags = autoConvertPcm | srcDefaultQuality;
+      if (i == 0)
+        flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+      CHECK(clients[i]->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 2000000, 0,
+                                   &format, nullptr));
+      CHECK(clients[i]->GetService(IID_PPV_ARGS(&inputs[i])));
+    }
+  }
+  void configure(IMFSinkWriter *writer) {
+    if (!enabled())
+      return;
+    if (!benchAudio)
+      openDevices();
+    mix.resize(capacity * 2);
+    for (bool compressed : {true, false}) {
+      ComPtr<IMFMediaType> type;
+      CHECK(MFCreateMediaType(&type));
+      CHECK(type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio));
+      CHECK(type->SetGUID(MF_MT_SUBTYPE,
+                          compressed ? MFAudioFormat_AAC : MFAudioFormat_PCM));
+      CHECK(type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2));
+      CHECK(type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, hz));
+      CHECK(type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16));
+      CHECK(type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                            compressed ? 24000 : hz * 4));
+      if (compressed)
+        CHECK(writer->AddStream(type.Get(), &stream));
+      else {
+        CHECK(type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4));
+        CHECK(writer->SetInputMediaType(stream, type.Get(), nullptr));
+      }
+    }
+    for (auto &c : clients)
+      if (c)
+        CHECK(c->Start());
+  }
+  void drain() {
+    for (auto &input : inputs) {
+      if (!input)
+        continue;
+      UINT32 next = 0;
+      CHECK(input->GetNextPacketSize(&next));
+      while (next) {
+        BYTE *data = nullptr;
+        UINT32 count = 0;
+        DWORD flags = 0;
+        UINT64 timestamp = 0;
+        CHECK(input->GetBuffer(&data, &count, &flags, nullptr, &timestamp));
+        if (origin && data &&
+            !(flags & (AUDCLNT_BUFFERFLAGS_SILENT |
+                       AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR))) {
+          auto first = ((long long)timestamp - origin) * hz / 10000000;
+          auto pcm = reinterpret_cast<const short *>(data);
+          for (UINT32 i = 0; i < count; ++i) {
+            auto frame = first + i;
+            if (frame < written || frame >= written + capacity)
+              continue;
+            auto pos = (frame % capacity) * 2;
+            mix[pos] += pcm[2 * i];
+            mix[pos + 1] += pcm[2 * i + 1];
+          }
+        }
+        CHECK(input->ReleaseBuffer(count));
+        CHECK(input->GetNextPacketSize(&next));
+      }
+    }
+  }
+  void writeTo(IMFSinkWriter *writer, long long end, bool flush = false) {
+    if (!enabled() || !origin)
+      return;
+    drain();
+    // Wait for overlapping packets from both endpoints before writing.
+    if (!flush)
+      end -= hz / 10;
+    while (end - written >= (flush ? 1 : block)) {
+      int count = (int)std::min<long long>(block, end - written);
+      DWORD bytes = count * 4;
+      ComPtr<IMFMediaBuffer> buffer;
+      CHECK(MFCreateMemoryBuffer(bytes, &buffer));
+      BYTE *memory = nullptr;
+      CHECK(buffer->Lock(&memory, nullptr, nullptr));
+      auto pcm = reinterpret_cast<short *>(memory);
+      for (int i = 0; i < count; ++i) {
+        auto pos = ((written + i) % capacity) * 2;
+        for (int c = 0; c < 2; ++c) {
+          int value = mix[pos + c];
+          mix[pos + c] = 0;
+          if (benchAudio) {
+            double time = (double)(written + i) / hz;
+            value = (int)(4500 * (std::sin(time * 2764.6015) +
+                                  std::sin(time * 5529.2031)));
+          }
+          pcm[i * 2 + c] = (short)std::clamp(value, -32768, 32767);
+        }
+      }
+      CHECK(buffer->Unlock());
+      CHECK(buffer->SetCurrentLength(bytes));
+      ComPtr<IMFSample> sample;
+      CHECK(MFCreateSample(&sample));
+      CHECK(sample->AddBuffer(buffer.Get()));
+      auto time = written * 10000000 / hz;
+      CHECK(sample->SetSampleTime(time));
+      CHECK(
+          sample->SetSampleDuration((written + count) * 10000000 / hz - time));
+      CHECK(writer->WriteSample(stream, sample.Get()));
+      written += count;
+    }
+  }
+};
+
 struct Engine {
+  AudioTrack audio;
   ComPtr<ID3D11Device> dev;
   ComPtr<ID3D11DeviceContext> ctx;
   ComPtr<IDXGIOutputDuplication> dup;
@@ -180,7 +327,10 @@ struct Engine {
       } else
         CHECK(writer->SetInputMediaType(stream, type.Get(), nullptr));
     }
+    audioError = true;
+    audio.configure(writer.Get());
     CHECK(writer->BeginWriting());
+    audioError = false;
   }
   void encode(long long n) {
     ComPtr<ID3D11Texture2D> yuv;
@@ -264,13 +414,21 @@ struct Engine {
         }
         if (!frames) {
           QueryPerformanceCounter(&start);
+          audio.origin = (long long)((long double)start.QuadPart * 10000000 /
+                                     freq.QuadPart);
           started = GetTickCount64();
         }
         encode(n++);
         frames++;
+        audioError = audio.enabled();
+        audio.writeTo(writer.Get(), n * AudioTrack::hz / fps);
+        audioError = false;
         if (bench && n >= fps * 5)
           break;
       }
+      audioError = audio.enabled();
+      audio.writeTo(writer.Get(), n * AudioTrack::hz / fps, true);
+      audioError = false;
     } catch (...) {
       writer->Finalize();
       throw;
@@ -284,8 +442,9 @@ struct Engine {
 #include <gdiplus.h>
 #include <shlwapi.h>
 #include <thread>
-constexpr int W = 544, H = 561;
-constexpr int cursorControl = 9, controlCount = 10;
+constexpr int W = 544, H = 615;
+constexpr int cursorControl = 9, micControl = 10, systemControl = 11,
+              controlCount = 12;
 wstring folder, prefs, notice;
 bool active = false, closing = false, keyOK = false, keyboard = false,
      tracking = false;
@@ -324,6 +483,10 @@ void setup() {
 void saveSettings() {
   if (prefs.empty())
     return;
+  WritePrivateProfileStringW(L"Audio", L"Microphone", captureMic ? L"1" : L"0",
+                             prefs.c_str());
+  WritePrivateProfileStringW(L"Audio", L"System", captureSystem ? L"1" : L"0",
+                             prefs.c_str());
   WritePrivateProfileStringW(L"Video", L"Resolution",
                              to_wstring(resolutionIndex).c_str(),
                              prefs.c_str());
@@ -343,12 +506,14 @@ struct Box {
   int x, y, w, h;
 };
 Box bounds(int i) {
+  if (i == micControl || i == systemControl)
+    return {i == micControl ? 44 : 275, 423, 225, 38};
   if (i == cursorControl)
     return {180, 372, 316, 36};
   if (i == 7)
     return {370, 16, 148, 36};
   if (i == 8)
-    return {26, 483, 492, 54};
+    return {26, 537, 492, 54};
   if (i == 0 || i == 2)
     return {180, i == 0 ? 205 : 262, 316, 36};
   return {180 + 106 * (i - 4), 319, 104, 36};
@@ -438,7 +603,9 @@ void paint(HDC dc) {
         12, status, true);
     wstring title = L"Primary display",
             detail = resolution(width, height) + L"   /   " +
-                     to_wstring(refresh) + L" Hz   /   MP4 video";
+                     to_wstring(refresh) + L" Hz   /   MP4" +
+                     (captureMic || captureSystem ? wstring(L" + audio")
+                                                  : wstring());
     if (active) {
       auto a = started.load();
       auto sec = a ? (GetTickCount64() - a) / 1000 : 0;
@@ -464,14 +631,14 @@ void paint(HDC dc) {
     g.ResetClip();
     line(g, 444, 146, 444, 153, status, 4);
     line(g, 428, 154, 460, 154, status, 3);
-    card(g, {26, 190, 492, 275}, 18, paper);
+    card(g, {26, 190, 492, 329}, 18, paper);
     const wchar_t *rows[] = {L"Resolution", L"Frame rate", L"Bitrate"};
     for (int j = 0; j < 3; j++) {
       int y = 223 + j * 57;
       txt(g, {44, y - 18, 124, 36}, rows[j], 16, ink, true);
       box(g, {176, y - 22, 324, 44}, well, 22);
     }
-    line(g, 46, 422, 498, 422, C(232, 226, 216), 1);
+    line(g, 46, 476, 498, 476, C(232, 226, 216), 1);
     wstring outputSize = resolution(ow, oh);
     if (ow > width || oh > height)
       outputSize += L"   (upscaled)";
@@ -511,6 +678,16 @@ void paint(HDC dc) {
         roundBox(g, 440, a.y + 6, 44, 24, 12,
                  captureCursor ? sage : C(123, 124, 115));
         dot(g, captureCursor ? 472 : 452, a.y + 18, 8, paper);
+      } else if (i == micControl || i == systemControl) {
+        bool on = i == micControl ? captureMic : captureSystem;
+        box(g, a, well, 18);
+        if (lit[i] > 0)
+          box(g, a, C((BYTE)(lit[i] * 24), 40, 72, 40), 18);
+        txt(g, {a.x + 14, a.y, 150, a.h},
+            i == micControl ? L"Microphone" : L"System sound", 14, ink, true);
+        roundBox(g, a.x + 165, a.y + 7, 44, 24, 12,
+                 on ? sage : C(123, 124, 115));
+        dot(g, a.x + (on ? 197 : 177), a.y + 19, 8, paper);
       } else if (i == 7) {
         card(g, a, 18, paper);
         if (lit[i] > 0)
@@ -526,16 +703,16 @@ void paint(HDC dc) {
         if (pressed == i)
           box(g, a, C(38, 0, 0, 0), 27);
         if (active)
-          roundBox(g, 178, 504, 12, 12, 3, paper);
+          roundBox(g, 178, 558, 12, 12, 3, paper);
         else
-          dot(g, 184, 510, 7, paper);
-        txt(g, {197, 483, 155, 54},
+          dot(g, 184, 564, 7, paper);
+        txt(g, {197, 537, 155, 54},
             active ? (stopping ? L"Saving..." : L"Stop and save")
                    : L"Start recording",
             18, paper, true, true);
         if (keyOK) {
-          roundBox(g, 460, 497, 38, 26, 10, C(38, 255, 255, 255));
-          txt(g, {460, 497, 38, 26}, L"F9", 14, paper, true, true);
+          roundBox(g, 460, 551, 38, 26, 10, C(38, 255, 255, 255));
+          txt(g, {460, 551, 38, 26}, L"F9", 14, paper, true, true);
         }
       }
     }
@@ -546,12 +723,12 @@ void paint(HDC dc) {
     if (!active && frames && !notice.empty())
       estimate = to_wstring(int(frames)) + L" frames   /   " +
                  to_wstring(int(skipped)) + L" missed";
-    txt(g, {44, 423, 150, 39},
+    txt(g, {44, 477, 150, 39},
         !keyOK && notice.empty() ? L"SHORTCUT"
         : notice.empty()         ? L"ESTIMATED SIZE"
                                  : L"LAST RECORDING",
         12, sub, true);
-    txt(g, {187, 423, 307, 39}, estimate, 14, sub, false, true);
+    txt(g, {187, 477, 307, 39}, estimate, 14, sub, false, true);
   }
   G output(dc);
   output.DrawImage(&frame, 0, 0, px(W), px(H));
@@ -594,6 +771,7 @@ void toggle() {
   stopping = false;
   setup();
   notice.clear();
+  audioError = false;
   focus = 8;
   hover = -1;
   SetTimer(panel, 1, 500, nullptr);
@@ -617,8 +795,11 @@ int hit(LPARAM l) {
 void action(int i) {
   if (!enabled(i))
     return;
-  if (i == cursorControl) {
-    captureCursor = !captureCursor;
+  if (i == cursorControl || i == micControl || i == systemControl) {
+    bool &setting = i == cursorControl ? captureCursor
+                    : i == micControl  ? captureMic
+                                       : captureSystem;
+    setting = !setting;
     saveSettings();
     InvalidateRect(panel, nullptr, FALSE);
     return;
@@ -692,6 +873,10 @@ LRESULT CALLBACK windowProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     COLORREF color = RGB(248, 245, 238);
     DwmSetWindowAttribute(h, 35, &color, sizeof(color));
     keyOK = RegisterHotKey(h, 1, MOD_NOREPEAT, VK_F9);
+    captureMic =
+        GetPrivateProfileIntW(L"Audio", L"Microphone", 0, prefs.c_str()) != 0;
+    captureSystem =
+        GetPrivateProfileIntW(L"Audio", L"System", 0, prefs.c_str()) != 0;
     captureCursor =
         GetPrivateProfileIntW(L"Video", L"Cursor", 1, prefs.c_str()) != 0;
     int val = GetPrivateProfileIntW(L"Video", L"Selection", 4, prefs.c_str());
@@ -847,7 +1032,14 @@ LRESULT CALLBACK windowProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
                L"encoding fails. For GPU errors select Power saving "
                L"(Intel) for SwiftCap in Windows Graphics settings.",
                (unsigned)w, (int)l);
-      MessageBoxW(h, buf, L"SwiftCap", MB_ICONWARNING);
+      MessageBoxW(
+          h,
+          audioError
+              ? L"Audio capture stopped. Check your default input and output "
+                L"devices. For microphone recording, allow desktop apps to "
+                L"access your mic in Windows Privacy settings."
+              : buf,
+          L"SwiftCap", MB_ICONWARNING);
     } else
       notice = L"CLIP SAVED";
     animate();
@@ -877,6 +1069,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
                 MB_ICONERROR);
     return 1;
   }
+  if (wstring(args) == L"--checkAudioDevices") {
+    captureMic = captureSystem = true;
+    try {
+      AudioTrack audio;
+      audio.openDevices();
+    } catch (Failure error) {
+      return error.line;
+    }
+    MFShutdown();
+    CoUninitialize();
+    return 0;
+  }
   if (wstring(args).find(L"--benchmark") == 0) {
     if (wstring(args) == L"--benchmark4k" ||
         wstring(args) == L"--benchmark4k30") {
@@ -889,6 +1093,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
       quality = 0;
     }
     bench = true;
+    benchAudio = wstring(args) == L"--benchmarkAudio";
+    captureSystem = wstring(args) == L"--benchmarkLoopback";
     benchCursor = wstring(args) == L"--benchmarkCursor" ||
                   wstring(args) == L"--benchmarkCursorOff";
     captureCursor = wstring(args) != L"--benchmarkCursorOff";
@@ -987,3 +1193,4 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR args, int show) {
   CoUninitialize();
   return 0;
 }
+
